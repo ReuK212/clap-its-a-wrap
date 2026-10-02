@@ -6,12 +6,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `clap-its-a-wrap` is an npm package that installs a `clap` command. `clap` starts a local Anthropic-compatible proxy (a bundled copy of `cognition-claude-proxy`) and then runs the `claude` CLI with `ANTHROPIC_BASE_URL` pointed at it. The proxy translates Anthropic Messages API calls into Connect-RPC/protobuf calls to the Devin CLI backend (`server.codeium.com`), so Claude Code can drive the models that backend offers (SWE-2, GLM, DeepSeek, Claude, GPT, "fusion" combos).
 
-Plain Node.js (>=18). There are no dependencies, no build step and no linter.
+Plain Node.js (>=18.19, needed for extensionless ESM `bin/clap`). The package is `"type": "module"`, so every file uses ESM `import`. There are no dependencies, no build step and no linter.
 
 ## Commands
 
 ```bash
-npm test                         # runs node test.js (file-existence/content smoke checks only)
+npm test                         # runs node test.js (file existence, `node --check` on every source, content smoke checks)
 node lib/proxy/src/server.js     # run the proxy directly (127.0.0.1:$CCP_PORT, default 8765)
 curl http://127.0.0.1:8765/health
 curl http://127.0.0.1:8765/v1/models
@@ -20,21 +20,17 @@ curl http://127.0.0.1:8765/v1/models
 
 Because `test.js` is a single script with no test filtering, the only way to run one check is to comment out the others.
 
-## Known breakage (as of this writing)
+To exercise the launcher without a real `claude` or touching `~/.clap`, put a stub `claude` script first on `PATH` and set `CLAP_CACHE_DIR`, `CLAP_WORKSPACE` and `CCP_PORT` to throwaway values. `/health` needs no API key.
 
-- `package.json` has no `"type": "module"`. `bin/clap` and `lib/proxy/src/*.js` use ESM `import`, and `test.js`/`preinstall.js` use `require`. Node auto-detects ESM for `test.js` (because of `import.meta`) and then fails on `require`. Choose one module system before you touch the tests.
-- `bin/clap`: `startProxy` uses `await` but is not `async`, which is a SyntaxError (`node --check bin/clap` fails).
-- `bin/clap`: `BUNDLED_PROXY` resolves to `bin/scripts/proxy`, but the bundled proxy actually lives at `lib/proxy`.
-- `lib/proxy/src/server.js` imports `./codeium.js`, which exists, but README and test.js don't list it.
-- Strings left over from the earlier `clap-agent` naming appear in `test.js`/`preinstall.js`, and `package.json` has placeholder author/repo fields.
+`package.json` still has placeholder `author`/`repository`/`bugs`/`homepage` values.
 
 ## Architecture
 
 **Launcher (`bin/clap`)**
 1. Loads `KEY=VALUE` lines from `$CLAP_WORKSPACE/.env.global` (default `~/repos/_ai_workspace/.env.global`) into `process.env`. If `CCP_API_KEY` is unset, it is copied from `COGNITION_API_KEY`.
 2. Resolves the proxy directory in this order: `--proxy DIR`, then `--update` (which `git clone`s into `$CLAP_CACHE_DIR`, default `~/.clap/cognition-claude-proxy`), then the cached clone, then the bundled copy. A directory is valid if it contains `src/server.js`.
-3. If `/health` already responds, it reuses that proxy. If the port is taken by something else, it refuses to start. Otherwise it spawns a detached `node src/server.js`, logs to `$CLAP_CACHE_DIR/proxy.log`, and polls `/health` for up to 5s.
-4. Sets `ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT/v1` and spawns `claude` with the remaining args. `--proxy` and `--update` are removed from those args.
+3. If `/health` already responds, it reuses that proxy. If the port is taken by something else, it refuses to start. Otherwise it spawns a detached, unref'd `node src/server.js`, with stdout and stderr going straight to `$CLAP_CACHE_DIR/proxy.log`, and polls `/health` for up to 5s. The proxy keeps running after `clap` exits, and later runs reuse it.
+4. Sets `ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT` and spawns `claude`. Leave `/v1` off: the SDK appends `/v1/messages` itself, and a `/v1` base sends every request to a 404, which Claude Code reports as "issue with the selected model". It spawns `claude` with the remaining args (`--proxy` and `--update` are removed). `clap` exits with `claude`'s exit code.
 
 **Proxy (`lib/proxy/src/`)**: the request path is `server.js` → `translate.js` → `codeium.js` → `proto.js`.
 - `server.js`: HTTP routes are `/health`, `/v1/models`, `/v1/messages` (streaming and non-streaming) and `/v1/messages/count_tokens` (a rough estimate: bytes divided by 8).
@@ -48,6 +44,16 @@ Because `test.js` is a single script with no test filtering, the only way to run
 - `models.js`: fetches the model catalog live from `GetCliModelConfigs`. If that fails, it falls back to the `models.json` snapshot. The result is cached for the life of the process.
 - `config.js`: API key comes from `CCP_API_KEY`, otherwise from `windsurf_api_key` in the Devin CLI's `credentials.toml` (`~/.config/devin/credentials.toml`, overridable via `CCP_CREDENTIALS`).
 
+**Model routing (`routing.js` + `routes.json`).** `server.js` rewrites the requested model before calling upstream, so Claude Code's own model names end up on SWE models.
+- **Defaults:** `claude-opus-*`/`claude-fable-*` → `swe-2-max`, `claude-sonnet-*` → `swe-2-high`, `claude-haiku-*` → `swe-2-medium`, and any other `claude-*` → `swe-2-high`. Non-Claude IDs pass through.
+- **Matching:** an exact key beats a glob, and among globs the longest pattern wins. A trailing `[1m]` is stripped. A target of `""` means pass through unchanged.
+- **Overrides:** `CCP_ROUTES_FILE` (a JSON file), then `CCP_ROUTES` (inline JSON). `CCP_ROUTING=off` disables routing.
+- **What the client sees:** responses echo the *requested* model name, and translate.js no longer copies the upstream's model name into responses. The routed model goes in the `x-ccp-model` response header and in a `[route] a -> b` line in the proxy log, logged once per pair.
+- **`max_tokens`:** clamped to the routed model's `maxOutput` from the catalog.
+- Every route target must be an upstream catalog ID (`GET /v1/models`). Upstream rejects anything else, including Claude Code's raw names, with 403 `permission_denied`. The tests check route targets against `models.json`.
+
+**403 `permission_denied` usually comes from the content filter, not the model.** Upstream returns the same error for filtered *content*. Example: WebSearch's "Allows Claude to search the web…" description failed every request that included that tool, whatever the model. To debug, set `CCP_DEBUG=1`, replay the dumped request with curl, and remove tools or lines one at a time. Fixes go in `sanitizeSystem` and `sanitizeToolDesc` in translate.js. The latter now rewrites "Claude" to "the assistant" but leaves "Claude Code" alone.
+
 `lib/proxy/claude-settings.json` is a Claude Code `modelPicker` config listing the upstream model IDs. A `[1m]` suffix marks 1M-context models, and `behavesAs` maps a model to a Claude model.
 
 ## Environment variables
@@ -59,6 +65,8 @@ Because `test.js` is a single script with no test filtering, the only way to run
 | `CCP_CREDENTIALS` | Path to Devin `credentials.toml` |
 | `CCP_UPSTREAM` | Upstream base URL (default `https://server.codeium.com`) |
 | `CCP_DEFAULT_MODEL` | Model used when the request has none (default `swe-2-high`) |
+| `CCP_ROUTES` / `CCP_ROUTES_FILE` | Extra model routes (inline JSON / JSON file), merged over `routes.json` |
+| `CCP_ROUTING` | `off` disables model routing |
 | `CCP_MAX_ATTEMPTS` | Upstream retry cap (default 8) |
 | `CCP_DEBUG` | Log requests and dump each request body to `$TMPDIR/ccp-req-*.json` |
 | `CCP_DEBUG_SSE` | Write the outgoing SSE stream to `$TMPDIR/ccp-sse-*.log` |

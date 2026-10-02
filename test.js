@@ -106,6 +106,51 @@ test('models.json has content', () => {
     }
 });
 
+// Test 7: Model routing
+const { loadRoutes, routeModel } = await import('./lib/proxy/src/routing.js');
+const routes = loadRoutes({});
+for (const [requested, expected] of [
+    ['claude-opus-5-5', 'swe-2-max'],
+    ['claude-opus-5-5[1m]', 'swe-2-max'],
+    ['claude-fable-5-1', 'swe-2-max'],
+    ['claude-sonnet-5-5', 'swe-2-high'],
+    ['claude-haiku-4-5-20251001', 'swe-2-medium'],
+    ['claude-something-new', 'swe-2-high'],
+    ['swe-2-medium', 'swe-2-medium'],
+    ['glm-5-2', 'glm-5-2'],
+]) {
+    test(`routes ${requested} -> ${expected}`, () => {
+        const got = routeModel(requested, routes);
+        if (got !== expected) throw new Error(`got ${got}`);
+    });
+}
+
+test('CCP_ROUTES overrides: exact beats glob, "" passes through', () => {
+    const r = loadRoutes({ CCP_ROUTES: '{"claude-opus-5-5":"glm-5-2","claude-sonnet-*":""}' });
+    if (routeModel('claude-opus-5-5', r) !== 'glm-5-2') throw new Error('exact override ignored');
+    if (routeModel('claude-opus-4-8', r) !== 'swe-2-max') throw new Error('glob lost');
+    if (routeModel('claude-sonnet-5-5', r) !== 'claude-sonnet-5-5') throw new Error('passthrough failed');
+});
+
+test('CCP_ROUTING=off disables routing', () => {
+    if (routeModel('claude-opus-5-5', loadRoutes({ CCP_ROUTING: 'off' })) !== 'claude-opus-5-5')
+        throw new Error('still routed');
+});
+
+test('routes.json targets exist in models.json snapshot', () => {
+    const ids = new Set(JSON.parse(fs.readFileSync(path.join(libDir, 'proxy', 'src', 'models.json'), 'utf8')).map((m) => m.id));
+    const missing = Object.values(routes).filter((t) => t && !ids.has(t));
+    if (missing.length) throw new Error(`unknown targets: ${missing.join(', ')}`);
+});
+
+// Test 8: Tool descriptions avoid the upstream filter
+const { sanitizeToolDesc } = await import('./lib/proxy/src/translate.js');
+test('sanitizeToolDesc rewrites Claude self-references, keeps "Claude Code"', () => {
+    const got = sanitizeToolDesc("- Allows Claude to search. Beyond Claude's cutoff. Run Claude Code.");
+    const want = "- Allows the assistant to search. Beyond the assistant's cutoff. Run Claude Code.";
+    if (got !== want) throw new Error(`got ${JSON.stringify(got)}`);
+});
+
 // Summary
 console.log('\n' + '='.repeat(50));
 console.log(`Tests passed: ${passed}`);

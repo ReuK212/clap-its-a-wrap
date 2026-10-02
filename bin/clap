@@ -15,11 +15,11 @@ import { spawn, execSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 const HOME = os.homedir();
-const PKG_DIR = path.dirname(new URL(import.meta.url).pathname);
-const SCRIPTS_DIR = path.join(PKG_DIR, 'scripts');
-const BUNDLED_PROXY = path.join(SCRIPTS_DIR, 'proxy');
+const PKG_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const BUNDLED_PROXY = path.join(PKG_DIR, 'lib', 'proxy');
 const DEFAULT_CACHE_DIR = path.join(HOME, '.clap');
 const PROXY_GITHUB = 'https://github.com/coderexpert123/cognition-claude-proxy.git';
 const DEFAULT_PORT = 8765;
@@ -165,7 +165,7 @@ function isPortInUse(port) {
 // Check if proxy is healthy
 function isProxyHealthy(port) {
     try {
-        execSync(`curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:${port}/health`, {
+        execSync(`curl -sf --max-time 1 -o /dev/null http://127.0.0.1:${port}/health`, {
             encoding: 'utf8',
             stdio: ['pipe', 'pipe', 'ignore']
         });
@@ -176,7 +176,7 @@ function isProxyHealthy(port) {
 }
 
 // Start the proxy
-function startProxy(proxyDir, port) {
+async function startProxy(proxyDir, port) {
     const serverScript = path.join(proxyDir, 'src', 'server.js');
     const logFile = path.join(getCacheDir(), 'proxy.log');
     
@@ -196,23 +196,24 @@ function startProxy(proxyDir, port) {
     // Start the proxy
     console.log(`Starting proxy on port ${port}...`);
     
-    const proc = spawn('node', [serverScript], {
+    // Hand the log file to the child directly (not via pipes) so the proxy
+    // outlives clap and clap can exit when claude does.
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    const logFd = fs.openSync(logFile, 'a');
+    const proc = spawn(process.execPath, [serverScript], {
         cwd: proxyDir,
         detached: true,
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', logFd, logFd]
     });
-    
-    // Write output to log file
-    const logStream = fs.createWriteStream(logFile, { flags: 'a' });
-    proc.stdout.pipe(logStream);
-    proc.stderr.pipe(logStream);
-    
+    fs.closeSync(logFd);
+    proc.unref();
+
     // Wait for proxy to become healthy (up to 5 seconds)
     for (let i = 0; i < 50; i++) {
         try {
             // Check if process is still running
             if (proc.exitCode !== null) {
-                console.error('Proxy exited before becoming ready. Check server.log');
+                console.error(`Proxy exited before becoming ready. Check ${logFile}`);
                 process.exit(1);
             }
             
@@ -229,7 +230,7 @@ function startProxy(proxyDir, port) {
         await new Promise(resolve => setTimeout(resolve, 100));
     }
     
-    console.error('Proxy did not become ready within 5 seconds. Check server.log');
+    console.error(`Proxy did not become ready within 5 seconds. Check ${logFile}`);
     process.exit(1);
 }
 
@@ -270,14 +271,15 @@ async function main() {
     await startProxy(proxyDir, port);
     
     // Set Anthropic base URL
-    process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}/v1`;
+    process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`; // SDK appends /v1/messages
     
     // Execute claude with remaining arguments
-    if (args.claudeArgs.length > 0) {
-        spawn('claude', args.claudeArgs, { stdio: 'inherit' });
-    } else {
-        spawn('claude', { stdio: 'inherit' });
-    }
+    const claude = spawn('claude', args.claudeArgs, { stdio: 'inherit' });
+    claude.on('error', (error) => {
+        console.error(`Error: failed to launch claude: ${error.message}`);
+        process.exit(1);
+    });
+    claude.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 0));
 }
 
 // Run main

@@ -46,6 +46,7 @@ clap --proxy /path/to/proxy "Custom proxy"
 Only the essential files from cognition-claude-proxy:
 - `src/server.js` - Proxy server
 - `src/config.js` - API key configuration
+- `src/codeium.js` - Upstream Connect-RPC client
 - `src/models.js` - **Model mapping logic**
 - `src/models.json` - **Model definitions**
 - `src/translate.js` - Message translation
@@ -55,7 +56,7 @@ No unnecessary files, no bloat.
 
 ## Requirements
 
-- Node.js v18+
+- Node.js v18.19+
 - Claude Code CLI (`claude` command)
 - git (for `--update` flag)
 - curl (for health checks)
@@ -83,6 +84,7 @@ clap-its-a-wrap/
 │       └── src/          # Minimal proxy with model mapping
 │           ├── server.js
 │           ├── config.js
+│           ├── codeium.js
 │           ├── models.js      # ✅ Model mapping
 │           ├── models.json     # ✅ Model definitions
 │           ├── translate.js
@@ -96,11 +98,26 @@ clap-its-a-wrap/
 
 ## Model Mapping
 
-The bundled proxy includes full model mapping support:
-- Claude models (claude-3-5-sonnet, claude-3-haiku, etc.)
-- Context window configurations
-- Token limits
-- Model family mappings
+Claude Code keeps asking for Claude models; the proxy reroutes them to SWE models
+(`lib/proxy/src/routes.json`):
+
+| Claude Code asks for | Sent upstream as |
+|---|---|
+| `claude-opus-*`, `claude-fable-*` | `swe-2-max` |
+| `claude-sonnet-*` | `swe-2-high` |
+| `claude-haiku-*` (background tasks) | `swe-2-medium` |
+| any other `claude-*` | `swe-2-high` |
+
+Other model ids (e.g. `--model glm-5-2`) pass through untouched. Override per run:
+
+```bash
+CCP_ROUTES='{"claude-opus-*":"swe-2-high"}' clap "..."   # change a route
+CCP_ROUTING=off clap --model claude-sonnet-5-5-medium     # no rerouting
+```
+
+Route targets must be ids from `curl http://127.0.0.1:8765/v1/models`. The proxy
+log (`~/.clap/proxy.log`) shows each `[route] requested -> upstream`. Route changes
+apply only after the running proxy is restarted.
 
 This is the **main point** of the proxy wrapper.
 
