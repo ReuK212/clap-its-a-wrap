@@ -9,6 +9,8 @@
  *   2. --update flag (force download from GitHub)
  *   3. Cached proxy (~/.clap/cognition-claude-proxy/)
  *   4. Bundled proxy (included with this package)
+ *
+ * `clap --routes` prints the model routing of the running proxy and exits.
  */
 
 import { spawn, execSync } from 'child_process';
@@ -23,11 +25,15 @@ const BUNDLED_PROXY = path.join(PKG_DIR, 'lib', 'proxy');
 const DEFAULT_CACHE_DIR = path.join(HOME, '.clap');
 const PROXY_GITHUB = 'https://github.com/coderexpert123/cognition-claude-proxy.git';
 const DEFAULT_PORT = 8765;
+// Claude Code sizes auto-compact for the Claude model it asked for (1M for
+// claude-opus-5-5), but routed requests land on SWE-2 (262K). This caps the
+// window; models with a smaller one (haiku: 200K) keep theirs.
+const ROUTED_COMPACT_WINDOW = '262000';
 
 // Parse command line arguments
 function parseArgs() {
     const args = process.argv.slice(2);
-    const result = { proxy: null, update: false, claudeArgs: [] };
+    const result = { proxy: null, update: false, routes: false, claudeArgs: [] };
     
     let i = 0;
     while (i < args.length) {
@@ -40,6 +46,9 @@ function parseArgs() {
                 console.error('Error: --proxy requires a path argument');
                 process.exit(1);
             }
+        } else if (arg === '--routes') {
+            result.routes = true;
+            i += 1;
         } else if (arg === '--update') {
             result.update = true;
             i += 1;
@@ -234,11 +243,54 @@ async function startProxy(proxyDir, port) {
     process.exit(1);
 }
 
+// Print the routes the running proxy actually uses (GET /routes)
+async function showRoutes(port) {
+    let info;
+    try {
+        const res = await fetch(`http://127.0.0.1:${port}/routes`, { signal: AbortSignal.timeout(2000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status} (proxy predates /routes? restart it)`);
+        info = await res.json();
+    } catch (error) {
+        console.error(`No routing info from a proxy on port ${port}: ${error.cause?.code || error.message}`);
+        console.error('Start one with `clap`, or point at another with CCP_PORT.');
+        process.exit(1);
+    }
+
+    const table = (rows) => {
+        const w0 = Math.max(...rows.map((r) => r[0].length));
+        const w1 = Math.max(...rows.map((r) => r[1].length));
+        for (const [from, to, note] of rows)
+            console.log(`  ${from.padEnd(w0)}  ->  ${note ? `${to.padEnd(w1)}  ${note}` : to}`);
+    };
+
+    console.log(`Proxy on 127.0.0.1:${port}, routing ${info.enabled ? 'on' : 'off'}`);
+    if (info.enabled) {
+        console.log('\nRoutes (exact id beats glob, longest glob wins, unmatched ids pass through):');
+        table(Object.entries(info.routes).map(([from, to]) => [from, to || '(pass through)']));
+    }
+    console.log(`\nRequests without a model use: ${info.default_model}`);
+    console.log('\nSeen since proxy start:');
+    if (info.seen.length) {
+        table(info.seen.map((s) => [
+            s.requested,
+            s.upstream === s.requested ? '(pass through)' : s.upstream,
+            `${s.count} request${s.count === 1 ? '' : 's'}`,
+        ]));
+    } else {
+        console.log('  (no requests yet)');
+    }
+}
+
 // Main function
 async function main() {
     const args = parseArgs();
     const port = parseInt(process.env.CCP_PORT || process.env.PROXY_PORT || DEFAULT_PORT, 10);
     process.env.CCP_PORT = port.toString();
+
+    if (args.routes) {
+        await showRoutes(port);
+        return;
+    }
     
     // Load API keys from .env.global if available
     const workspaceDir = process.env.CLAP_WORKSPACE || path.join(HOME, 'repos', '_ai_workspace');
@@ -272,6 +324,9 @@ async function main() {
     
     // Set Anthropic base URL
     process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`; // SDK appends /v1/messages
+    if (!process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW && !/^(off|0|false)$/i.test(process.env.CCP_ROUTING || '')) {
+        process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = ROUTED_COMPACT_WINDOW;
+    }
     
     // Execute claude with remaining arguments
     const claude = spawn('claude', args.claudeArgs, { stdio: 'inherit' });

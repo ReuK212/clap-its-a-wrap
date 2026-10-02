@@ -5,6 +5,7 @@
 
 import { execFileSync } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -150,6 +151,50 @@ test('sanitizeToolDesc rewrites Claude self-references, keeps "Claude Code"', ()
     const want = "- Allows the assistant to search. Beyond the assistant's cutoff. Run Claude Code.";
     if (got !== want) throw new Error(`got ${JSON.stringify(got)}`);
 });
+
+// Test 9: GET /routes and `clap --routes` against a live proxy (no API key needed)
+{
+    const { spawn } = await import('child_process');
+    const port = String(19000 + Math.floor(Math.random() * 1000));
+    const env = { ...process.env, CCP_PORT: port, CCP_ROUTES: '{"claude-test-x":"swe-1-6"}' };
+    const server = spawn(process.execPath, [path.join(libDir, 'proxy', 'src', 'server.js')], { env, stdio: 'ignore' });
+    let info = null;
+    for (let i = 0; i < 50 && !info; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        try { info = await (await fetch(`http://127.0.0.1:${port}/routes`)).json(); } catch {}
+    }
+    try {
+        test('GET /routes reports active routes incl. CCP_ROUTES override', () => {
+            if (!info) throw new Error('proxy did not answer /routes');
+            if (!info.enabled || info.routes['claude-opus-*'] !== 'swe-2-max' || info.routes['claude-test-x'] !== 'swe-1-6')
+                throw new Error(JSON.stringify(info.routes));
+            if (!Array.isArray(info.seen)) throw new Error('missing seen[]');
+        });
+        test('clap --routes prints the live routes', () => {
+            const out = execFileSync(path.join(binDir, 'clap'), ['--routes'], { env, encoding: 'utf8' });
+            if (!/routing on/.test(out) || !/claude-test-x\s+->\s+swe-1-6/.test(out)) throw new Error(out);
+        });
+        // Stub `claude` that echoes the env clap hands it
+        const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clap-test-'));
+        fs.writeFileSync(path.join(stubDir, 'claude'),
+            '#!/bin/sh\necho "BASE=$ANTHROPIC_BASE_URL WINDOW=$CLAUDE_CODE_AUTO_COMPACT_WINDOW"\n', { mode: 0o755 });
+        const runClap = (extra) => execFileSync(path.join(binDir, 'clap'), [], {
+            env: { ...env, PATH: `${stubDir}${path.delimiter}${process.env.PATH}`, CLAUDE_CODE_AUTO_COMPACT_WINDOW: '', ...extra },
+            encoding: 'utf8',
+        });
+        test('clap points claude at the proxy and caps the compact window', () => {
+            const out = runClap({});
+            if (!out.includes(`BASE=http://127.0.0.1:${port} `) || !out.includes('WINDOW=262000')) throw new Error(out);
+        });
+        test('clap keeps a user-set compact window and skips it with routing off', () => {
+            if (!runClap({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: '500000' }).includes('WINDOW=500000')) throw new Error('override lost');
+            if (!/WINDOW=\s*$/m.test(runClap({ CCP_ROUTING: 'off' }))) throw new Error('set despite CCP_ROUTING=off');
+        });
+        fs.rmSync(stubDir, { recursive: true, force: true });
+    } finally {
+        server.kill();
+    }
+}
 
 // Summary
 console.log('\n' + '='.repeat(50));

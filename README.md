@@ -39,6 +39,9 @@ clap --update "Get latest version"
 
 # Use specific proxy path
 clap --proxy /path/to/proxy "Custom proxy"
+
+# Show the running proxy's model routes and what it has rerouted so far
+clap --routes
 ```
 
 ## What's Included
@@ -115,9 +118,14 @@ CCP_ROUTES='{"claude-opus-*":"swe-2-high"}' clap "..."   # change a route
 CCP_ROUTING=off clap --model claude-sonnet-5-5-medium     # no rerouting
 ```
 
-Route targets must be ids from `curl http://127.0.0.1:8765/v1/models`. The proxy
+Route targets must be ids from `curl http://127.0.0.1:8765/v1/models`. `clap --routes`
+lists the routes the running proxy uses and every model it has seen, and the proxy
 log (`~/.clap/proxy.log`) shows each `[route] requested -> upstream`. Route changes
 apply only after the running proxy is restarted.
+
+Because Claude Code believes it is talking to Claude (up to a 1M-token window) while
+SWE-2 has 262K, `clap` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=262000` so auto-compact
+kicks in in time. Set it yourself to override; it is left alone with `CCP_ROUTING=off`.
 
 This is the **main point** of the proxy wrapper.
 

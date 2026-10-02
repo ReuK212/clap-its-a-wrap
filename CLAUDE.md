@@ -16,6 +16,7 @@ node lib/proxy/src/server.js     # run the proxy directly (127.0.0.1:$CCP_PORT, 
 curl http://127.0.0.1:8765/health
 curl http://127.0.0.1:8765/v1/models
 ./bin/clap [--proxy DIR] [--update] [claude args...]
+./bin/clap --routes              # print the running proxy's routes + reroutes seen (GET /routes); starts nothing
 ```
 
 Because `test.js` is a single script with no test filtering, the only way to run one check is to comment out the others.
@@ -30,10 +31,10 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 1. Loads `KEY=VALUE` lines from `$CLAP_WORKSPACE/.env.global` (default `~/repos/_ai_workspace/.env.global`) into `process.env`. If `CCP_API_KEY` is unset, it is copied from `COGNITION_API_KEY`.
 2. Resolves the proxy directory in this order: `--proxy DIR`, then `--update` (which `git clone`s into `$CLAP_CACHE_DIR`, default `~/.clap/cognition-claude-proxy`), then the cached clone, then the bundled copy. A directory is valid if it contains `src/server.js`.
 3. If `/health` already responds, it reuses that proxy. If the port is taken by something else, it refuses to start. Otherwise it spawns a detached, unref'd `node src/server.js`, with stdout and stderr going straight to `$CLAP_CACHE_DIR/proxy.log`, and polls `/health` for up to 5s. The proxy keeps running after `clap` exits, and later runs reuse it.
-4. Sets `ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT` and spawns `claude`. Leave `/v1` off: the SDK appends `/v1/messages` itself, and a `/v1` base sends every request to a 404, which Claude Code reports as "issue with the selected model". It spawns `claude` with the remaining args (`--proxy` and `--update` are removed). `clap` exits with `claude`'s exit code.
+4. Sets `ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT` and spawns `claude`. Leave `/v1` off: the SDK appends `/v1/messages` itself, and a `/v1` base sends every request to a 404, which Claude Code reports as "issue with the selected model". It spawns `claude` with the remaining args (`--proxy` and `--update` are removed). `clap` exits with `claude`'s exit code. It also sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=262000` (SWE-2's window) unless the user set it or `CCP_ROUTING=off`. Claude Code otherwise sizes compaction for the Claude model it asked for: 1M for `claude-opus-5-5`, checked with `clap -p /context`. This variable caps the window and never raises it, so Haiku keeps 200K. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` only applies to models Claude Code doesn't recognise, which is why it isn't used.
 
 **Proxy (`lib/proxy/src/`)**: the request path is `server.js` → `translate.js` → `codeium.js` → `proto.js`.
-- `server.js`: HTTP routes are `/health`, `/v1/models`, `/v1/messages` (streaming and non-streaming) and `/v1/messages/count_tokens` (a rough estimate: bytes divided by 8).
+- `server.js`: HTTP routes are `/health`, `/routes` (active routing table, default model, and per-requested-model upstream and request counts since start), `/v1/models`, `/v1/messages` (streaming and non-streaming) and `/v1/messages/count_tokens` (a rough estimate: bytes divided by 8).
   - Upstream failures are retried up to `CCP_MAX_ATTEMPTS` times, except auth, precondition and "prompt is too long" errors.
   - For streaming requests, the proxy buffers upstream events until the first content-bearing one arrives, and only then commits the 200/SSE response. A failure before that point still returns a proper HTTP error and can be retried. A failure after commit is sent as an SSE `error` event.
 - `translate.js`: converts between Anthropic messages and the internal "chisel" message shape (roles 1=user, 2=assistant, 4=tool_result) in both directions, including thinking/signature blocks and tool calls.
