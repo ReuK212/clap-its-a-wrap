@@ -56,8 +56,8 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 - Every route target must be an upstream catalog ID (`GET /v1/models`). Upstream rejects anything else, including Claude Code's raw names, with 403 `permission_denied`. The tests check route targets against `models.json`.
 
 **Allowlist (`loadPolicy`/`applyPolicy` in routing.js).** This check runs after routing, on the upstream ID.
-- **Sources:** `CCP_POLICY_FILE` (JSON `{allowed, reroute_blocked_to}`), overridden by `CCP_ALLOWED_MODELS` (comma-separated IDs or globs) and `CCP_REROUTE_BLOCKED_TO`.
-- **Behaviour:** an empty list allows everything. A blocked model goes to `reroute_blocked_to`; if that is null or `""`, the request gets a 400 `invalid_request_error`, which Claude Code shows verbatim as "API Error: 400 …". The reroute target must itself be allowed, otherwise the proxy refuses to start.
+- **Sources:** `CCP_POLICY_FILE` (JSON `{allowed, reroute_blocked_to}`); if that is unset or missing, the bundled `policy.json` (`swe-2-*` allowed, blocked → `swe-2-high`). Either is overridden by `CCP_ALLOWED_MODELS` (comma-separated IDs or globs) and `CCP_REROUTE_BLOCKED_TO`.
+- **Behaviour:** an empty list allows everything (a saved file with `"allowed": []` is how "all" is stored). A blocked model goes to `reroute_blocked_to`; if that is null or `""`, the request gets a 400 `invalid_request_error`, which Claude Code shows verbatim as "API Error: 400 …". The reroute target must itself be allowed, otherwise the proxy refuses to start.
 - **Reporting:** `/routes` reports the policy, and `seen[].blocked` holds the model that was blocked.
 - **`clap` side:** `loadEnv` always points `CCP_POLICY_FILE` at `$CLAP_CACHE_DIR/models.json`. `--setup-models` writes that file and restarts the proxy, killing whatever listens on the port via `lsof` (Unix only).
 - **Scripting:** the setup step reads answers one per line from stdin (see `createPrompter`), so it can be scripted, as test.js does.
@@ -76,7 +76,7 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 | `CCP_UPSTREAM` | Upstream base URL (default `https://server.codeium.com`) |
 | `CCP_DEFAULT_MODEL` | Model used when the request has none (default `swe-2-high`) |
 | `CCP_ROUTES` / `CCP_ROUTES_FILE` | Extra model routes (inline JSON / JSON file), merged over `routes.json` |
-| `CCP_POLICY_FILE` | Allowlist JSON (clap sets `$CLAP_CACHE_DIR/models.json`) |
+| `CCP_POLICY_FILE` | Allowlist JSON (clap sets `$CLAP_CACHE_DIR/models.json`; falls back to bundled `policy.json`) |
 | `CCP_ALLOWED_MODELS` / `CCP_REROUTE_BLOCKED_TO` | Override the allowlist / blocked target (`""` = reject) |
 | `CCP_SHOW_MODEL` | `off` stops the `[model: ...]` line before answers |
 | `CCP_ROUTING` | `off` disables model routing |

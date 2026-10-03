@@ -37,7 +37,7 @@ test('bin/clap exists', () => {
     }
 });
 
-for (const file of ['server.js', 'config.js', 'codeium.js', 'models.js', 'models.json', 'translate.js', 'proto.js']) {
+for (const file of ['server.js', 'config.js', 'codeium.js', 'models.js', 'models.json', 'routes.json', 'policy.json', 'translate.js', 'proto.js']) {
     test(`lib/proxy/src/${file} exists`, () => {
         if (!fs.existsSync(path.join(libDir, 'proxy', 'src', file))) {
             throw new Error(`proxy ${file} not found`);
@@ -199,12 +199,23 @@ test('sanitizeToolDesc rewrites Claude self-references, keeps "Claude Code"', ()
 // Test 11: allowlist policy
 const { loadPolicy, applyPolicy } = await import('./lib/proxy/src/routing.js');
 test('allowlist: allowed passes, blocked reroutes or rejects, empty allows all', () => {
+    const empty = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clap-policy-')), 'models.json');
+    fs.writeFileSync(empty, JSON.stringify({ allowed: [], reroute_blocked_to: null }));
     const reroute = loadPolicy({ CCP_ALLOWED_MODELS: 'swe-2-high, swe-1-*', CCP_REROUTE_BLOCKED_TO: 'swe-2-high' });
     const check = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(JSON.stringify(got)); };
     check(applyPolicy('swe-1-6', reroute), { model: 'swe-1-6', blocked: false });
     check(applyPolicy('swe-2-max', reroute), { model: 'swe-2-high', blocked: true });
-    check(applyPolicy('swe-2-max', loadPolicy({ CCP_ALLOWED_MODELS: 'swe-2-high' })), { model: null, blocked: true });
-    check(applyPolicy('anything', loadPolicy({})), { model: 'anything', blocked: false });
+    check(applyPolicy('swe-2-max', loadPolicy({ CCP_ALLOWED_MODELS: 'swe-2-high', CCP_REROUTE_BLOCKED_TO: '' })), { model: null, blocked: true });
+    check(applyPolicy('anything', loadPolicy({ CCP_POLICY_FILE: empty })), { model: 'anything', blocked: false });
+    fs.rmSync(path.dirname(empty), { recursive: true, force: true });
+});
+test('allowlist: bundled default allows swe-2-*, sends the rest to swe-2-high', () => {
+    const def = loadPolicy({ CCP_POLICY_FILE: path.join(os.tmpdir(), 'clap-no-such-policy.json') });
+    const ids = JSON.parse(fs.readFileSync(path.join(libDir, 'proxy', 'src', 'models.json'), 'utf8')).map((m) => m.id);
+    if (!ids.includes(def.reroute)) throw new Error(`default reroute target ${def.reroute} not in models.json`);
+    const check = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(JSON.stringify(got)); };
+    check(applyPolicy('swe-2-max', def), { model: 'swe-2-max', blocked: false });
+    check(applyPolicy('glm-5-2', def), { model: 'swe-2-high', blocked: true });
 });
 test('allowlist: env overrides the policy file; reroute target must be allowed', () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clap-policy-')), 'models.json');

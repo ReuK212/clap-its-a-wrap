@@ -154,7 +154,12 @@ This is the **main point** of the proxy wrapper.
    with an error that names the allowlist.
 3. **Apply**: offers to restart the running proxy so the list takes effect.
 
-The answers are saved in `~/.clap/models.json`:
+Out of the box (no `~/.clap/models.json` yet) the bundled default
+`lib/proxy/src/policy.json` applies: every `swe-2-*` model is allowed and anything
+else is sent to `swe-2-high`. To lift the limit, run `clap --setup-models` and
+answer `all`.
+
+The answers are saved in `~/.clap/models.json`, which replaces the default:
 
 ```json
 { "allowed": ["swe-2-high", "swe-2-medium"], "reroute_blocked_to": "swe-2-high" }
