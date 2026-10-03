@@ -1,7 +1,7 @@
 {
   "name": "clap-its-a-wrap",
   "version": "1.0.0",
-  "description": "Run Claude Code on SWE-2 models through a local Anthropic-compatible proxy, with model routing and an allowlist",
+  "description": "Run Claude Code on other models through a local Anthropic-compatible proxy, with model routing and an allowlist. ATM: SWE-2 models as they're free with API",
   "type": "module",
   "bin": {
     "clap": "./bin/clap"
@@ -21,6 +21,14 @@
   ],
   "author": "Regis",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ReuK212/clap-its-a-wrap.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ReuK212/clap-its-a-wrap/issues"
+  },
+  "homepage": "https://github.com/ReuK212/clap-its-a-wrap#readme",
   "engines": {
     "node": ">=18.19.0"
   },
