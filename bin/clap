@@ -13,6 +13,8 @@
  * `clap --routes` prints the model routing of the running proxy and exits.
  * `clap --setup-models` asks which upstream models are allowed and where blocked
  * requests go, saves it to ~/.clap/models.json and restarts the proxy.
+ * `clap --doctor` checks Node, claude, git and the API key, and offers to
+ * install or update claude.
  */
 
 import { spawn, execSync } from 'child_process';
@@ -36,7 +38,7 @@ const ROUTED_COMPACT_WINDOW = '262000';
 // Parse command line arguments
 function parseArgs() {
     const args = process.argv.slice(2);
-    const result = { proxy: null, update: false, routes: false, setupModels: false, claudeArgs: [] };
+    const result = { proxy: null, update: false, routes: false, setupModels: false, doctor: false, claudeArgs: [] };
     
     let i = 0;
     while (i < args.length) {
@@ -51,6 +53,9 @@ function parseArgs() {
             }
         } else if (arg === '--setup-models') {
             result.setupModels = true;
+            i += 1;
+        } else if (arg === '--doctor') {
+            result.doctor = true;
             i += 1;
         } else if (arg === '--routes') {
             result.routes = true;
@@ -183,14 +188,11 @@ function isPortInUse(port) {
 }
 
 // Check if proxy is healthy
-function isProxyHealthy(port) {
+async function isProxyHealthy(port) {
     try {
-        execSync(`curl -sf --max-time 1 -o /dev/null http://127.0.0.1:${port}/health`, {
-            encoding: 'utf8',
-            stdio: ['pipe', 'pipe', 'ignore']
-        });
-        return true;
-    } catch (error) {
+        const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+        return res.ok;
+    } catch {
         return false;
     }
 }
@@ -201,13 +203,13 @@ async function startProxy(proxyDir, port) {
     const logFile = path.join(getCacheDir(), 'proxy.log');
     
     // Check if already running and healthy
-    if (isProxyHealthy(port)) {
+    if (await isProxyHealthy(port)) {
         console.log(`Reusing healthy proxy on port ${port}`);
         return true;
     }
     
     // Check for port conflict
-    if (isPortInUse(port) && !isProxyHealthy(port)) {
+    if (isPortInUse(port)) {
         console.error(`Port ${port} is already in use but not by a healthy proxy.`);
         console.error('Refusing to kill the existing process.');
         process.exit(1);
@@ -238,7 +240,7 @@ async function startProxy(proxyDir, port) {
             }
             
             // Check if healthy
-            if (isProxyHealthy(port)) {
+            if (await isProxyHealthy(port)) {
                 console.log(`Proxy started successfully on port ${port}`);
                 return true;
             }
@@ -311,6 +313,10 @@ async function main() {
     }
     
     loadEnv();
+    if (args.doctor) {
+        process.exitCode = await doctor();
+        return;
+    }
     if (args.setupModels) {
         await setupModels(port);
         return;
@@ -329,6 +335,10 @@ async function main() {
     // Execute claude with remaining arguments
     const claude = spawn('claude', args.claudeArgs, { stdio: 'inherit' });
     claude.on('error', (error) => {
+        if (error.code === 'ENOENT') {
+            console.error('Error: the claude command was not found. Run `clap --doctor` to install it.');
+            process.exit(1);
+        }
         console.error(`Error: failed to launch claude: ${error.message}`);
         process.exit(1);
     });
@@ -478,7 +488,7 @@ async function setupModels(port) {
 
         // Step 3: apply
         console.log('\nStep 3/3: apply');
-        if (!isProxyHealthy(port)) {
+        if (!(await isProxyHealthy(port))) {
             console.log(`  No proxy running on port ${port}; the next clap run starts one with this list.`);
             return;
         }
@@ -493,6 +503,76 @@ async function setupModels(port) {
     } finally {
         prompt.close();
     }
+}
+
+// ---- clap --doctor ----
+
+const CLAUDE_INSTALL = process.platform === 'win32'
+    ? 'powershell -NoProfile -Command "irm https://claude.ai/install.ps1 | iex"'
+    : 'curl -fsSL https://claude.ai/install.sh | bash';
+
+function commandVersion(cmd) {
+    try {
+        return execSync(`${cmd} --version`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n')[0];
+    } catch {
+        return null;
+    }
+}
+
+// Returns the exit code: 0 when everything clap needs is there.
+async function doctor() {
+    const ok = (msg) => console.log(`  ok    ${msg}`);
+    const bad = (msg) => console.log(`  MISS  ${msg}`);
+    let problems = 0;
+    console.log('clap doctor\n');
+
+    const [maj, min] = process.versions.node.split('.').map(Number);
+    if (maj > 18 || (maj === 18 && min >= 19)) ok(`node ${process.versions.node}`);
+    else { bad(`node ${process.versions.node}: 18.19 or newer is required`); problems++; }
+
+    const git = commandVersion('git');
+    if (git) ok(git);
+    else console.log('  --    git not found (only needed for clap --update)');
+
+    try {
+        const { loadApiKey } = await import(path.join(BUNDLED_PROXY, 'src', 'config.js'));
+        loadApiKey();
+        ok(`API key (${process.env.CCP_API_KEY ? 'CCP_API_KEY / COGNITION_API_KEY' : 'Devin credentials.toml'})`);
+    } catch (error) {
+        bad(`API key: ${error.message}`);
+        console.log('        Set COGNITION_API_KEY in your environment or in .env.global, or log in with the Devin CLI.');
+        problems++;
+    }
+
+    const prompt = createPrompter();
+    try {
+        const claude = commandVersion('claude');
+        if (claude) {
+            ok(`claude ${claude}`);
+            const ans = (await prompt.ask('\n  Update claude to the latest version? [y/N]: '))?.trim();
+            if (/^y/i.test(ans || '')) execSync('claude update', { stdio: 'inherit' });
+        } else {
+            bad('claude (Claude Code CLI) not found');
+            console.log(`        Installer: ${CLAUDE_INSTALL}`);
+            const ans = (await prompt.ask('\n  Install it now? [Y/n]: '))?.trim();
+            if (/^n/i.test(ans || '')) problems++;
+            else {
+                try {
+                    execSync(CLAUDE_INSTALL, { stdio: 'inherit', shell: process.platform === 'win32' ? undefined : '/bin/bash' });
+                } catch {}
+                if (commandVersion('claude')) ok('claude installed');
+                else {
+                    bad('claude is still not on PATH (open a new terminal, or add ~/.local/bin to PATH)');
+                    problems++;
+                }
+            }
+        }
+    } finally {
+        prompt.close();
+    }
+
+    console.log(problems ? `\n${problems} problem(s) left.` : '\nAll set: run clap.');
+    return problems ? 1 : 0;
 }
 
 // Stop whatever proxy listens on `port` (our own: it must answer /health)

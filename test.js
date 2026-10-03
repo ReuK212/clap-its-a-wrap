@@ -228,6 +228,23 @@ test('allowlist: env overrides the policy file; reroute target must be allowed',
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
 });
 
+// Test 13: clap --doctor reports a missing claude and API key without installing
+test('clap --doctor flags missing claude and API key, installs nothing on "n"', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clap-doctor-'));
+    try {
+        const env = { ...process.env, PATH: '/usr/bin:/bin', CLAP_WORKSPACE: dir, CLAP_CACHE_DIR: dir,
+            CCP_API_KEY: '', COGNITION_API_KEY: '', CCP_CREDENTIALS: path.join(dir, 'none') };
+        let out, code = 0;
+        try {
+            out = execFileSync(process.execPath, [path.join(binDir, 'clap'), '--doctor'], { env, input: 'n\n', encoding: 'utf8' });
+        } catch (e) { out = e.stdout; code = e.status; }
+        if (code !== 1 || !/MISS\s+API key/.test(out) || !/MISS\s+claude/.test(out) || !/2 problem/.test(out))
+            throw new Error(`exit ${code}\n${out}`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 // Test 12: clap --setup-models (scripted) + a proxy enforcing the saved file
 {
     const { spawn } = await import('child_process');

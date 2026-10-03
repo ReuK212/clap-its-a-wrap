@@ -7,7 +7,6 @@
     "clap": "./bin/clap"
   },
   "scripts": {
-    "preinstall": "node preinstall.js",
     "test": "node test.js"
   },
   "keywords": [
@@ -34,9 +33,7 @@
   },
   "files": [
     "bin",
-    "lib",
-    "preinstall.js",
-    "test.js"
+    "lib"
   ],
   "dependencies": {},
   "devDependencies": {}

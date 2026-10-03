@@ -23,7 +23,12 @@ clap "Your prompt here"
 
 ```bash
 npm install -g clap-its-a-wrap
+clap --doctor        # checks Node, claude, git and the API key; offers to install/update claude
 ```
+
+No install scripts run, so npm asks for no approvals. `clap --doctor` installs a
+missing `claude` with Anthropic's native installer (into `~/.local`, no sudo), after
+asking.
 
 ## Usage
 
@@ -45,6 +50,9 @@ clap --routes
 
 # Choose which upstream models are allowed and where blocked requests go
 clap --setup-models
+
+# Check (and fix) what clap needs
+clap --doctor
 ```
 
 ## What's Included
@@ -63,9 +71,11 @@ No unnecessary files, no bloat.
 ## Requirements
 
 - Node.js v18.19+
-- Claude Code CLI (`claude` command)
-- git (for `--update` flag)
-- curl (for health checks)
+- Claude Code CLI (`claude` command); `clap --doctor` can install it
+- An upstream API key: `COGNITION_API_KEY` / `CCP_API_KEY`, or a Devin CLI login
+  (`~/.config/devin/credentials.toml`). The Devin CLI itself is not needed: the proxy
+  talks to the backend directly.
+- git (only for the `--update` flag)
 
 ## Command Name
 
@@ -96,7 +106,6 @@ clap-its-a-wrap/
 │           ├── translate.js
 │           └── proto.js
 ├── package.json
-├── preinstall.js        # Pre-install checks
 ├── test.js              # Tests
 ├── README.md
 └── LICENSE

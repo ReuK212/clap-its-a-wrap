@@ -17,6 +17,7 @@ curl http://127.0.0.1:8765/health
 curl http://127.0.0.1:8765/v1/models
 ./bin/clap [--proxy DIR] [--update] [claude args...]
 ./bin/clap --setup-models        # interactive: allowlist + where blocked models go -> ~/.clap/models.json, restarts proxy
+./bin/clap --doctor              # checks node/claude/git/API key; offers to install or update claude
 ./bin/clap --routes              # print the running proxy's routes + reroutes seen (GET /routes); starts nothing
 ```
 
@@ -31,7 +32,7 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 **Launcher (`bin/clap`)**
 1. Loads `KEY=VALUE` lines from `$CLAP_WORKSPACE/.env.global` (default `~/repos/_ai_workspace/.env.global`) into `process.env`. If `CCP_API_KEY` is unset, it is copied from `COGNITION_API_KEY`.
 2. Resolves the proxy directory in this order: `--proxy DIR`, then `--update` (which `git clone`s into `$CLAP_CACHE_DIR`, default `~/.clap/cognition-claude-proxy`), then the cached clone, then the bundled copy. A directory is valid if it contains `src/server.js`.
-3. If `/health` already responds, it reuses that proxy. If the port is taken by something else, it refuses to start. Otherwise it spawns a detached, unref'd `node src/server.js`, with stdout and stderr going straight to `$CLAP_CACHE_DIR/proxy.log`, and polls `/health` for up to 5s. The proxy keeps running after `clap` exits, and later runs reuse it.
+3. If `/health` already responds, it reuses that proxy. If the port is taken by something else, it refuses to start. Otherwise it spawns a detached, unref'd `node src/server.js`, with stdout and stderr going straight to `$CLAP_CACHE_DIR/proxy.log`, and polls `/health` (via `fetch`; no curl needed) for up to 5s. The proxy keeps running after `clap` exits, and later runs reuse it.
 4. Sets `ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT` and spawns `claude`. Leave `/v1` off: the SDK appends `/v1/messages` itself, and a `/v1` base sends every request to a 404, which Claude Code reports as "issue with the selected model". It spawns `claude` with the remaining args (`--proxy` and `--update` are removed). `clap` exits with `claude`'s exit code. It also sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=262000` (SWE-2's window) unless the user set it or `CCP_ROUTING=off`. Claude Code otherwise sizes compaction for the Claude model it asked for: 1M for `claude-opus-5-5`, checked with `clap -p /context`. This variable caps the window and never raises it, so Haiku keeps 200K. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` only applies to models Claude Code doesn't recognise, which is why it isn't used.
 
 **Proxy (`lib/proxy/src/`)**: the request path is `server.js` → `translate.js` → `codeium.js` → `proto.js`.
@@ -44,7 +45,9 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 - `codeium.js`: Connect-RPC client for `GetChatMessage`. It impersonates the `devin-cli`/`chisel` client metadata and clamps sampling params into the range upstream accepts.
 - `proto.js`: a hand-written protobuf wire codec with no schema. Field numbers are hard-coded in `codeium.js` and `models.js`, so a protocol change means editing those numbers by hand.
 - `models.js`: fetches the model catalog live from `GetCliModelConfigs`. If that fails, it falls back to the `models.json` snapshot. The result is cached for the life of the process.
-- `config.js`: API key comes from `CCP_API_KEY`, otherwise from `windsurf_api_key` in the Devin CLI's `credentials.toml` (`~/.config/devin/credentials.toml`, overridable via `CCP_CREDENTIALS`).
+- `config.js`: API key comes from `CCP_API_KEY`, otherwise from `windsurf_api_key` in the Devin CLI's `credentials.toml` (`~/.config/devin/credentials.toml`, overridable via `CCP_CREDENTIALS`). The Devin CLI itself is never run, so it isn't a dependency; `codeium.js` only sends its client name in the request metadata.
+
+There are no install scripts, so `npm i -g` needs no `allow-scripts` approval. `clap --doctor` handles setup: it installs a missing `claude` via `https://claude.ai/install.sh` (or `install.ps1` on Windows) and runs `claude update`, each only after a yes/no question. A `claude` spawn failing with ENOENT tells the user to run it.
 
 **Model routing (`routing.js` + `routes.json`).** `server.js` rewrites the requested model before calling upstream, so Claude Code's own model names end up on SWE models.
 - **Defaults:** `claude-opus-*`/`claude-fable-*` → `swe-2-max`, `claude-sonnet-*` → `swe-2-high`, `claude-haiku-*` → `swe-2-medium`, and any other `claude-*` → `swe-2-high`. Non-Claude IDs pass through.
@@ -63,8 +66,6 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 - **Scripting:** the setup step reads answers one per line from stdin (see `createPrompter`), so it can be scripted, as test.js does.
 
 **403 `permission_denied` usually comes from the content filter, not the model.** Upstream returns the same error for filtered *content*. Example: WebSearch's "Allows Claude to search the web…" description failed every request that included that tool, whatever the model. To debug, set `CCP_DEBUG=1`, replay the dumped request with curl, and remove tools or lines one at a time. Fixes go in `sanitizeSystem` and `sanitizeToolDesc` in translate.js. The latter now rewrites "Claude" to "the assistant" but leaves "Claude Code" alone.
-
-`lib/proxy/claude-settings.json` is a Claude Code `modelPicker` config listing the upstream model IDs. A `[1m]` suffix marks 1M-context models, and `behavesAs` maps a model to a Claude model.
 
 ## Environment variables
 
