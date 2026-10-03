@@ -1,120 +1,80 @@
 # clap-its-a-wrap
 
-**CLAP** (Claude + Local Anthropic Proxy) - Minimal wrapper with model mapping.
+**CLAP** (Claude + Local Anthropic Proxy) runs Claude Code on SWE-2 models.
 
-## What is it?
+`clap` starts a small local proxy and then runs `claude` against it. The proxy
+translates Claude Code's Anthropic API calls for the Devin/Codeium backend
+(`server.codeium.com`) and reroutes Claude model names to SWE-2 models. Everything
+else works like `claude`: same arguments, same interactive UI.
 
-A lightweight Node.js package that wraps Claude Code with a local proxy that includes **model mapping**. 
-
-The command is still `clap` (just like `claude`):
-```bash
-clap "Your prompt here"
 ```
-
-## Features
-
-- ✅ Works from any directory
-- ✅ Auto-manages proxy with model mapping
-- ✅ Supports `--proxy` and `--update` flags
-- ✅ Pure Node.js, no Python required
-- ✅ Minimal footprint (only essential files)
+$ clap -p "who are you?"
+[model: swe-2-max]
+I'm an AI coding assistant ...
+```
 
 ## Installation
 
 ```bash
 npm install -g clap-its-a-wrap
-clap --doctor        # checks Node, claude, git and the API key; offers to install/update claude
+clap --doctor
 ```
 
-No install scripts run, so npm asks for no approvals. `clap --doctor` installs a
-missing `claude` with Anthropic's native installer (into `~/.local`, no sudo), after
-asking.
+- **No approvals:** the package runs no install scripts, so npm asks for none.
+- **What `--doctor` checks:** Node, `claude`, `git` and your API key.
+- **What it can install:** if `claude` is missing, it offers to install it with
+  Anthropic's native installer, into `~/.local` with no sudo. If `claude` is already
+  there, it offers to update it.
+
+### API key
+
+The proxy needs a key for the Devin/Codeium backend. It looks in these places, in
+order:
+
+1. `CCP_API_KEY` or `COGNITION_API_KEY` in your environment.
+2. A `.env.global` file of `KEY=VALUE` lines in `$CLAP_WORKSPACE`, which defaults to
+   `~/repos/_ai_workspace`. Example: `COGNITION_API_KEY=...`.
+3. The Devin CLI login file, `~/.config/devin/credentials.toml`. You can point
+   `CCP_CREDENTIALS` at another path.
+
+The Devin CLI itself does not need to be installed: the proxy talks to the backend
+directly. Run `clap --doctor` again to confirm the key is found.
+
+### Requirements
+
+- Node.js 18.19 or newer.
+- Claude Code (`claude`). `clap --doctor` can install it.
+- git, but only for `clap --update`.
+- Tested on macOS and Linux. Restarting the proxy from `clap --setup-models` uses
+  `lsof`, so it does not work on Windows.
 
 ## Usage
 
 ```bash
-# Basic usage
-clap "Fix the authentication bug"
+clap                           # interactive Claude Code session, through the proxy
+clap -p "Fix the auth bug"     # any claude argument works the same way
+clap --model haiku             # Claude model names are rerouted (see below)
 
-# With model specification
-clap --model claude-3-5-sonnet "Review this PR"
-
-# Force download latest proxy
-clap --update "Get latest version"
-
-# Use specific proxy path
-clap --proxy /path/to/proxy "Custom proxy"
-
-# Show the running proxy's model routes and what it has rerouted so far
-clap --routes
-
-# Choose which upstream models are allowed and where blocked requests go
-clap --setup-models
-
-# Check (and fix) what clap needs
-clap --doctor
+clap --doctor                  # check and fix what clap needs
+clap --routes                  # show the running proxy's routes, allowlist and traffic
+clap --setup-models            # choose allowed models and where blocked requests go
 ```
 
-## What's Included
+All other arguments, including `--help`, are passed straight to `claude`.
 
-Only the essential files from cognition-claude-proxy:
-- `src/server.js` - Proxy server
-- `src/config.js` - API key configuration
-- `src/codeium.js` - Upstream Connect-RPC client
-- `src/models.js` - **Model mapping logic**
-- `src/models.json` - **Model definitions**
-- `src/translate.js` - Message translation
-- `src/proto.js` - Protocol buffer handling
+### Starting the proxy
 
-No unnecessary files, no bloat.
+- **First run:** `clap` starts the proxy in the background on `127.0.0.1:8765`
+  (`CCP_PORT` changes the port). Its log is `~/.clap/proxy.log`.
+- **Later runs:** the proxy keeps running after `claude` exits, and later runs reuse
+  it.
+- **After changing settings:** restart the proxy by killing it and running `clap`
+  again. `clap --setup-models` offers to restart it for you.
 
-## Requirements
+## Model routing
 
-- Node.js v18.19+
-- Claude Code CLI (`claude` command); `clap --doctor` can install it
-- An upstream API key: `COGNITION_API_KEY` / `CCP_API_KEY`, or a Devin CLI login
-  (`~/.config/devin/credentials.toml`). The Devin CLI itself is not needed: the proxy
-  talks to the backend directly.
-- git (only for the `--update` flag)
-
-## Command Name
-
-The command is **`clap`** (same as before), not `clap-its-a-wrap`. The package name is `clap-its-a-wrap` for npm, but the installed command is:
-
-```bash
-$ which clap
-# /usr/local/bin/clap
-
-$ clap --help
-# Runs the wrapper
-```
-
-## Structure
-
-```
-clap-its-a-wrap/
-├── bin/
-│   └── clap              # CLI entry point
-├── lib/
-│   └── proxy/
-│       └── src/          # Minimal proxy with model mapping
-│           ├── server.js
-│           ├── config.js
-│           ├── codeium.js
-│           ├── models.js      # ✅ Model mapping
-│           ├── models.json     # ✅ Model definitions
-│           ├── translate.js
-│           └── proto.js
-├── package.json
-├── test.js              # Tests
-├── README.md
-└── LICENSE
-```
-
-## Model Mapping
-
-Claude Code keeps asking for Claude models; the proxy reroutes them to SWE models
-(`lib/proxy/src/routes.json`):
+Claude Code keeps asking for Claude models. The proxy sends them to SWE-2 models
+instead (`lib/proxy/src/routes.json`):
 
 | Claude Code asks for | Sent upstream as |
 |---|---|
@@ -123,77 +83,110 @@ Claude Code keeps asking for Claude models; the proxy reroutes them to SWE model
 | `claude-haiku-*` (background tasks) | `swe-2-medium` |
 | any other `claude-*` | `swe-2-high` |
 
-Other model ids (e.g. `--model glm-5-2`) pass through untouched. Override per run:
+Other model IDs pass through unchanged, but the allowlist below then applies to
+them. To change a route, pass it at startup:
 
 ```bash
-CCP_ROUTES='{"claude-opus-*":"swe-2-high"}' clap "..."   # change a route
-CCP_ROUTING=off clap --model claude-sonnet-5-5-medium     # no rerouting
+CCP_ROUTES='{"claude-opus-*":"swe-2-high"}' clap   # change a route
+CCP_ROUTING=off clap                               # no rerouting
 ```
 
-Every answer starts with the upstream model that actually wrote it:
+These settings are read when the proxy starts, so restart it first. Route targets
+must be IDs from `curl http://127.0.0.1:8765/v1/models`.
 
-```
-$ clap -p "who are you?"
-[model: swe-2-max]
-I'm an AI coding assistant accessed via an API. ...
-```
-
-The proxy strips that line from the conversation history before it goes upstream,
-so the model never sees it. Turn it off with `CCP_SHOW_MODEL=off` (restart the proxy).
-
-Route targets must be ids from `curl http://127.0.0.1:8765/v1/models`. `clap --routes`
-lists the routes the running proxy uses and every model it has seen, and the proxy
-log (`~/.clap/proxy.log`) shows each `[route] requested -> upstream`. Route changes
-apply only after the running proxy is restarted.
-
-Because Claude Code believes it is talking to Claude (up to a 1M-token window) while
-SWE-2 has 262K, `clap` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=262000` so auto-compact
-kicks in in time. Set it yourself to override; it is left alone with `CCP_ROUTING=off`.
-
-This is the **main point** of the proxy wrapper.
+- **Seeing which model answered:** every answer starts with a `[model: <id>]` line.
+  The proxy removes that line from the history before sending it upstream. Turn it
+  off with `CCP_SHOW_MODEL=off`.
+- **Context window:** Claude Code thinks it has a Claude model, with up to a
+  1M-token window, but SWE-2 has 262K. So `clap` sets
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=262000`, which makes automatic summarising of
+  long conversations start in time. Set the variable yourself to override this.
 
 ## Restricting models
 
-`clap --setup-models` walks you through three steps:
+By default only `swe-2-*` models are allowed. A request for any other model, for
+example `--model glm-5-2`, is answered by `swe-2-high`. The default lives in
+`lib/proxy/src/policy.json`.
 
-1. **Allowed models**: comma-separated upstream ids or globs (`swe-2-high,swe-1-*`),
-   checked against the live catalog (`?` lists every model, `? swe` searches).
-   `all` removes the limit.
-2. **Blocked requests**: either rerouted to one of the allowed models, or rejected
-   with an error that names the allowlist.
-3. **Apply**: offers to restart the running proxy so the list takes effect.
+To change it, run `clap --setup-models`. It asks three things:
 
-Out of the box (no `~/.clap/models.json` yet) the bundled default
-`lib/proxy/src/policy.json` applies: every `swe-2-*` model is allowed and anything
-else is sent to `swe-2-high`. To lift the limit, run `clap --setup-models` and
-answer `all`.
+1. **Allowed models:** upstream IDs or globs, separated by commas
+   (`swe-2-high,swe-1-*`). `?` lists the catalog, `? swe` searches it, and `all`
+   removes the limit.
+2. **Blocked requests:** reroute them to one of the allowed models, or reject them
+   with an error.
+3. **Apply:** restart the running proxy so the new list takes effect.
 
-The answers are saved in `~/.clap/models.json`, which replaces the default:
+Your answers are saved to `~/.clap/models.json`, which replaces the default:
 
 ```json
 { "allowed": ["swe-2-high", "swe-2-medium"], "reroute_blocked_to": "swe-2-high" }
 ```
 
-The check runs on the upstream model *after* routing, so it covers `--model`,
-background Haiku calls, subagents and anything else that reaches the proxy. For
-example, with the list above Opus (routed to `swe-2-max`) lands on `swe-2-high`.
-`clap --routes` shows the list and marks every blocked request. For a one-off
-override, set `CCP_ALLOWED_MODELS="swe-2-high"` and/or `CCP_REROUTE_BLOCKED_TO=""`
-(`""` means reject) and restart the proxy.
+- **What the check covers:** it applies to the upstream model after routing, so it
+  catches `--model`, background Haiku calls, subagents and anything else that
+  reaches the proxy.
+- **One-off override:** set `CCP_ALLOWED_MODELS` and/or `CCP_REROUTE_BLOCKED_TO`
+  (`""` means reject), then restart the proxy.
+- **Claude Code's own picker:** to limit what `/model` offers as well, add
+  `availableModels` and `enforceAvailableModels: true` to `~/.claude/settings.json`.
 
-To also limit what Claude Code's `/model` picker offers, add `availableModels` and
-`enforceAvailableModels: true` to `~/.claude/settings.json`.
+## Environment variables
 
-## Publishing
+| Variable | Purpose |
+|---|---|
+| `CCP_PORT` | Proxy port (default 8765) |
+| `CCP_API_KEY` / `COGNITION_API_KEY` | Upstream API key |
+| `CCP_CREDENTIALS` | Path to the Devin CLI's `credentials.toml` |
+| `CCP_ROUTES` / `CCP_ROUTES_FILE` | Extra routes (inline JSON or a JSON file) |
+| `CCP_ROUTING` | `off` disables rerouting |
+| `CCP_ALLOWED_MODELS` / `CCP_REROUTE_BLOCKED_TO` | Override the allowlist |
+| `CCP_SHOW_MODEL` | `off` removes the `[model: ...]` line |
+| `CCP_DEBUG` | Log requests and dump each one to `$TMPDIR`. The dumps contain your prompts. |
+| `CLAP_CACHE_DIR` | Where clap keeps its log and settings (default `~/.clap`) |
+| `CLAP_WORKSPACE` | Directory containing `.env.global` |
+
+## Advanced: using another proxy
+
+- **`clap --proxy DIR`:** runs the proxy from `DIR`, which must contain
+  `src/server.js`.
+- **`clap --update`:** clones the original `cognition-claude-proxy` into
+  `~/.clap/cognition-claude-proxy`, and from then on every `clap` run uses that clone
+  instead of the bundled proxy.
+
+The original proxy has no model routing and no allowlist. To go back to the bundled
+proxy, delete `~/.clap/cognition-claude-proxy`.
+
+## Structure
+
+```
+bin/clap                  # launcher: env, proxy lifecycle, --doctor/--routes/--setup-models
+lib/proxy/src/
+  server.js               # HTTP server: /v1/messages, /v1/models, /routes, /health
+  translate.js            # Anthropic <-> upstream message translation
+  codeium.js, proto.js    # Connect-RPC client and protobuf codec
+  routing.js              # model routing and allowlist
+  routes.json             # default routes
+  policy.json             # default allowlist
+  models.js, models.json  # model catalog (live, with a bundled snapshot)
+  config.js               # API key lookup
+test.js                   # npm test (not published)
+```
+
+## Development
 
 ```bash
-# Bump version
-npm version patch
+npm test          # 48 checks; starts throwaway proxies on random ports
+npm link          # use this checkout as the global clap
+```
 
-# Publish to npm
+### Releasing
+
+```bash
+npm version <major|minor|patch>    # bumps package.json, commits and tags vX.Y.Z
 npm publish
 ```
 
 ## License
 
-MIT License - see [LICENSE](LICENSE)
+MIT. See [LICENSE](LICENSE).

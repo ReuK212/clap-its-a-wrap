@@ -25,7 +25,7 @@ Because `test.js` is a single script with no test filtering, the only way to run
 
 To exercise the launcher without a real `claude` or touching `~/.clap`, put a stub `claude` script first on `PATH` and set `CLAP_CACHE_DIR`, `CLAP_WORKSPACE` and `CCP_PORT` to throwaway values. `/health` needs no API key.
 
-`package.json` still has placeholder `author`/`repository`/`bugs`/`homepage` values.
+`package.json` has no `repository`/`homepage` yet (no remote). Release with `npm version <bump>` (commits and tags `vX.Y.Z`), then `npm publish`; `npm pack --dry-run` shows what ships (`bin`, `lib`, README, LICENSE, package.json).
 
 ## Architecture
 

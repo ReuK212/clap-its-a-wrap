@@ -1,7 +1,7 @@
 {
   "name": "clap-its-a-wrap",
   "version": "0.1.0",
-  "description": "CLAP: Claude + Local Anthropic Proxy wrapper - minimal version with model mapping",
+  "description": "Run Claude Code on SWE-2 models through a local Anthropic-compatible proxy, with model routing and an allowlist",
   "type": "module",
   "bin": {
     "clap": "./bin/clap"
@@ -11,30 +11,21 @@
   },
   "keywords": [
     "claude",
+    "claude-code",
     "anthropic",
     "proxy",
-    "ai",
-    "agent",
     "devin",
-    "model-mapping"
+    "codeium",
+    "swe-2",
+    "model-routing"
   ],
-  "author": "Your Name",
+  "author": "Regis",
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/your-username/clap_its_a_wrap.git"
-  },
-  "bugs": {
-    "url": "https://github.com/your-username/clap_its_a_wrap/issues"
-  },
-  "homepage": "https://github.com/your-username/clap_its_a_wrap#readme",
   "engines": {
     "node": ">=18.19.0"
   },
   "files": [
     "bin",
     "lib"
-  ],
-  "dependencies": {},
-  "devDependencies": {}
+  ]
 }
