@@ -42,6 +42,9 @@ clap --proxy /path/to/proxy "Custom proxy"
 
 # Show the running proxy's model routes and what it has rerouted so far
 clap --routes
+
+# Choose which upstream models are allowed and where blocked requests go
+clap --setup-models
 ```
 
 ## What's Included
@@ -118,6 +121,17 @@ CCP_ROUTES='{"claude-opus-*":"swe-2-high"}' clap "..."   # change a route
 CCP_ROUTING=off clap --model claude-sonnet-5-5-medium     # no rerouting
 ```
 
+Every answer starts with the upstream model that actually wrote it:
+
+```
+$ clap -p "who are you?"
+[model: swe-2-max]
+I'm an AI coding assistant accessed via an API. ...
+```
+
+The proxy strips that line from the conversation history before it goes upstream,
+so the model never sees it. Turn it off with `CCP_SHOW_MODEL=off` (restart the proxy).
+
 Route targets must be ids from `curl http://127.0.0.1:8765/v1/models`. `clap --routes`
 lists the routes the running proxy uses and every model it has seen, and the proxy
 log (`~/.clap/proxy.log`) shows each `[route] requested -> upstream`. Route changes
@@ -128,6 +142,33 @@ SWE-2 has 262K, `clap` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=262000` so auto-com
 kicks in in time. Set it yourself to override; it is left alone with `CCP_ROUTING=off`.
 
 This is the **main point** of the proxy wrapper.
+
+## Restricting models
+
+`clap --setup-models` walks you through three steps:
+
+1. **Allowed models**: comma-separated upstream ids or globs (`swe-2-high,swe-1-*`),
+   checked against the live catalog (`?` lists every model, `? swe` searches).
+   `all` removes the limit.
+2. **Blocked requests**: either rerouted to one of the allowed models, or rejected
+   with an error that names the allowlist.
+3. **Apply**: offers to restart the running proxy so the list takes effect.
+
+The answers are saved in `~/.clap/models.json`:
+
+```json
+{ "allowed": ["swe-2-high", "swe-2-medium"], "reroute_blocked_to": "swe-2-high" }
+```
+
+The check runs on the upstream model *after* routing, so it covers `--model`,
+background Haiku calls, subagents and anything else that reaches the proxy. For
+example, with the list above Opus (routed to `swe-2-max`) lands on `swe-2-high`.
+`clap --routes` shows the list and marks every blocked request. For a one-off
+override, set `CCP_ALLOWED_MODELS="swe-2-high"` and/or `CCP_REROUTE_BLOCKED_TO=""`
+(`""` means reject) and restart the proxy.
+
+To also limit what Claude Code's `/model` picker offers, add `availableModels` and
+`enforceAvailableModels: true` to `~/.claude/settings.json`.
 
 ## Publishing
 

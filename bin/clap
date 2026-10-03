@@ -11,9 +11,12 @@
  *   4. Bundled proxy (included with this package)
  *
  * `clap --routes` prints the model routing of the running proxy and exits.
+ * `clap --setup-models` asks which upstream models are allowed and where blocked
+ * requests go, saves it to ~/.clap/models.json and restarts the proxy.
  */
 
 import { spawn, execSync } from 'child_process';
+import readline from 'readline';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -33,7 +36,7 @@ const ROUTED_COMPACT_WINDOW = '262000';
 // Parse command line arguments
 function parseArgs() {
     const args = process.argv.slice(2);
-    const result = { proxy: null, update: false, routes: false, claudeArgs: [] };
+    const result = { proxy: null, update: false, routes: false, setupModels: false, claudeArgs: [] };
     
     let i = 0;
     while (i < args.length) {
@@ -46,6 +49,9 @@ function parseArgs() {
                 console.error('Error: --proxy requires a path argument');
                 process.exit(1);
             }
+        } else if (arg === '--setup-models') {
+            result.setupModels = true;
+            i += 1;
         } else if (arg === '--routes') {
             result.routes = true;
             i += 1;
@@ -63,6 +69,11 @@ function parseArgs() {
 // Get cache directory from environment or use default
 function getCacheDir() {
     return process.env.CLAP_CACHE_DIR || DEFAULT_CACHE_DIR;
+}
+
+// Allowlist written by `clap --setup-models`, read by the proxy at startup
+function getPolicyFile() {
+    return process.env.CCP_POLICY_FILE || path.join(getCacheDir(), 'models.json');
 }
 
 // Resolve proxy directory based on priority
@@ -268,13 +279,20 @@ async function showRoutes(port) {
         console.log('\nRoutes (exact id beats glob, longest glob wins, unmatched ids pass through):');
         table(Object.entries(info.routes).map(([from, to]) => [from, to || '(pass through)']));
     }
+    if (info.allowed?.length) {
+        console.log(`\nAllowed upstream models: ${info.allowed.join(', ')}`);
+        console.log(`Blocked models go to: ${info.reroute_blocked_to ?? '(rejected with an error)'}`);
+    } else {
+        console.log('\nAllowed upstream models: all (set up a list with clap --setup-models)');
+    }
     console.log(`\nRequests without a model use: ${info.default_model}`);
+    console.log(`Answers start with [model: ...]: ${info.show_model ? 'yes' : 'no'} (CCP_SHOW_MODEL)`);
     console.log('\nSeen since proxy start:');
     if (info.seen.length) {
         table(info.seen.map((s) => [
             s.requested,
-            s.upstream === s.requested ? '(pass through)' : s.upstream,
-            `${s.count} request${s.count === 1 ? '' : 's'}`,
+            s.blocked ? (s.upstream ?? '(rejected)') : s.upstream === s.requested ? '(pass through)' : s.upstream,
+            `${s.count} request${s.count === 1 ? '' : 's'}${s.blocked ? `  [blocked: ${s.blocked}]` : ''}`,
         ]));
     } else {
         console.log('  (no requests yet)');
@@ -292,7 +310,33 @@ async function main() {
         return;
     }
     
-    // Load API keys from .env.global if available
+    loadEnv();
+    if (args.setupModels) {
+        await setupModels(port);
+        return;
+    }
+
+    // Resolve and start proxy
+    const proxyDir = resolveProxyDir();
+    await startProxy(proxyDir, port);
+    
+    // Set Anthropic base URL
+    process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`; // SDK appends /v1/messages
+    if (!process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW && !/^(off|0|false)$/i.test(process.env.CCP_ROUTING || '')) {
+        process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = ROUTED_COMPACT_WINDOW;
+    }
+    
+    // Execute claude with remaining arguments
+    const claude = spawn('claude', args.claudeArgs, { stdio: 'inherit' });
+    claude.on('error', (error) => {
+        console.error(`Error: failed to launch claude: ${error.message}`);
+        process.exit(1);
+    });
+    claude.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 0));
+}
+
+// Load API keys from .env.global (if present) and point the proxy at the allowlist
+function loadEnv() {
     const workspaceDir = process.env.CLAP_WORKSPACE || path.join(HOME, 'repos', '_ai_workspace');
     const envFile = path.join(workspaceDir, '.env.global');
     if (fs.existsSync(envFile)) {
@@ -317,24 +361,144 @@ async function main() {
     if (!process.env.CCP_API_KEY && process.env.COGNITION_API_KEY) {
         process.env.CCP_API_KEY = process.env.COGNITION_API_KEY;
     }
-    
-    // Resolve and start proxy
-    const proxyDir = resolveProxyDir();
-    await startProxy(proxyDir, port);
-    
-    // Set Anthropic base URL
-    process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`; // SDK appends /v1/messages
-    if (!process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW && !/^(off|0|false)$/i.test(process.env.CCP_ROUTING || '')) {
-        process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = ROUTED_COMPACT_WINDOW;
-    }
-    
-    // Execute claude with remaining arguments
-    const claude = spawn('claude', args.claudeArgs, { stdio: 'inherit' });
-    claude.on('error', (error) => {
-        console.error(`Error: failed to launch claude: ${error.message}`);
-        process.exit(1);
+    process.env.CCP_POLICY_FILE = getPolicyFile();
+}
+
+// ---- clap --setup-models ----
+
+const globRe = (g) => new RegExp(`^${g.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+
+// Line-queue prompt: works on a TTY and with piped answers (one per line).
+// EOF answers every remaining question with its default.
+function createPrompter() {
+    const rl = readline.createInterface({ input: process.stdin, terminal: false });
+    const lines = [];
+    const waiting = [];
+    let closed = false;
+    rl.on('line', (l) => {
+        if (!waiting.length) return lines.push(l);
+        if (!process.stdin.isTTY) process.stdout.write(`${l}\n`); // a terminal echoes by itself
+        waiting.shift()(l);
     });
-    claude.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 0));
+    rl.on('close', () => { closed = true; while (waiting.length) waiting.shift()(null); });
+    return {
+        ask(question) {
+            process.stdout.write(question);
+            if (lines.length) { const l = lines.shift(); process.stdout.write(`${l}\n`); return Promise.resolve(l); }
+            if (closed) { process.stdout.write('\n'); return Promise.resolve(null); }
+            return new Promise((resolve) => waiting.push(resolve));
+        },
+        close: () => rl.close(),
+    };
+}
+
+async function fetchJson(port, route) {
+    try {
+        const res = await fetch(`http://127.0.0.1:${port}${route}`, { signal: AbortSignal.timeout(15000) });
+        return res.ok ? await res.json() : null;
+    } catch {
+        return null;
+    }
+}
+
+async function setupModels(port) {
+    const snapshotDir = path.join(BUNDLED_PROXY, 'src');
+    const live = await fetchJson(port, '/v1/models');
+    const catalog = live
+        ? live.data.map((m) => m.id)
+        : JSON.parse(fs.readFileSync(path.join(snapshotDir, 'models.json'), 'utf8')).map((m) => m.id);
+    const routeInfo = await fetchJson(port, '/routes');
+    const routes = routeInfo?.routes ?? JSON.parse(fs.readFileSync(path.join(snapshotDir, 'routes.json'), 'utf8'));
+    const policyFile = getPolicyFile();
+    const current = fs.existsSync(policyFile) ? JSON.parse(fs.readFileSync(policyFile, 'utf8')) : null;
+
+    console.log('Model allowlist setup');
+    console.log(`  catalog: ${catalog.length} models (${live ? `live from proxy on port ${port}` : 'bundled snapshot; start clap first for the live list'})`);
+    console.log(`  saving to: ${policyFile}`);
+    if (process.env.CCP_ALLOWED_MODELS !== undefined || process.env.CCP_REROUTE_BLOCKED_TO !== undefined)
+        console.log('  note: CCP_ALLOWED_MODELS / CCP_REROUTE_BLOCKED_TO are set in your environment and override this file');
+
+    const prompt = createPrompter();
+    try {
+        // Step 1: allowed models
+        const routeTargets = [...new Set(Object.values(routes).filter(Boolean))];
+        const defAllowed = (current?.allowed?.length ? current.allowed : routeTargets).join(',');
+        console.log('\nStep 1/3: which upstream models may be used?');
+        console.log('  Comma-separated ids or globs (e.g. swe-2-high,swe-1-*). "all" removes the limit.');
+        console.log('  Type ? to list every model, or ? <text> to search.');
+        let allowed;
+        for (;;) {
+            const ans = (await prompt.ask(`  Allowed [${defAllowed}]: `))?.trim();
+            if (ans?.startsWith('?')) {
+                const q = ans.slice(1).trim();
+                const hits = catalog.filter((id) => id.includes(q));
+                console.log(hits.length ? hits.map((id) => `    ${id}`).join('\n') : '    (no match)');
+                continue;
+            }
+            if (ans === null && !defAllowed) { allowed = []; break; }
+            const raw = ans || defAllowed;
+            if (/^(all|\*)$/i.test(raw)) { allowed = []; break; }
+            const entries = raw.split(',').map((e) => e.trim()).filter(Boolean);
+            const unknown = entries.filter((e) => !catalog.some((id) => globRe(e).test(id)));
+            if (!unknown.length) { allowed = entries; break; }
+            console.log(`  Not in the catalog: ${unknown.join(', ')}. Try again (? <text> to search).`);
+            if (ans === null) throw new Error('no valid allowlist given');
+        }
+
+        // Step 2: where blocked requests go
+        let reroute = null;
+        if (allowed.length) {
+            const isOk = (id) => allowed.some((e) => globRe(e).test(id));
+            console.log('\n  With this list, the current routes behave like this:');
+            for (const [from, to] of Object.entries(routes))
+                if (to) console.log(`    ${from.padEnd(18)} -> ${to.padEnd(14)} ${isOk(to) ? 'allowed' : 'BLOCKED'}`);
+            const choices = catalog.filter(isOk).slice(0, 20);
+            console.log('\nStep 2/3: where should requests for blocked models go?');
+            console.log('  0) reject them with an error');
+            choices.forEach((id, i) => console.log(`  ${i + 1}) ${id}`));
+            const prev = current?.reroute_blocked_to;
+            const def = prev === null ? '0' : String(Math.max(choices.indexOf(prev), 0) + 1);
+            for (;;) {
+                const ans = (await prompt.ask(`  Choice [${def}]: `))?.trim() || def;
+                const n = Number(ans);
+                if (n === 0) break;
+                if (Number.isInteger(n) && n >= 1 && n <= choices.length) { reroute = choices[n - 1]; break; }
+                if (isOk(ans)) { reroute = ans; break; }
+                console.log(`  Enter 0-${choices.length} or an allowed model id.`);
+            }
+        }
+
+        fs.mkdirSync(path.dirname(policyFile), { recursive: true });
+        fs.writeFileSync(policyFile, JSON.stringify({ allowed, reroute_blocked_to: reroute }, null, 2) + '\n');
+        console.log(`\nSaved ${policyFile}`);
+        console.log(allowed.length
+            ? `  allowed: ${allowed.join(', ')}\n  blocked -> ${reroute ?? 'rejected with an error'}`
+            : '  allowed: all models');
+
+        // Step 3: apply
+        console.log('\nStep 3/3: apply');
+        if (!isProxyHealthy(port)) {
+            console.log(`  No proxy running on port ${port}; the next clap run starts one with this list.`);
+            return;
+        }
+        const ans = (await prompt.ask(`  Restart the proxy on port ${port} now so this takes effect? [Y/n]: `))?.trim();
+        if (/^n/i.test(ans || '')) {
+            console.log('  Not restarted. The running proxy keeps its old list until it restarts.');
+            return;
+        }
+        restartProxy(port);
+        await startProxy(resolveProxyDir(), port);
+        console.log('  Check it with: clap --routes');
+    } finally {
+        prompt.close();
+    }
+}
+
+// Stop whatever proxy listens on `port` (our own: it must answer /health)
+function restartProxy(port) {
+    const pids = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    for (const pid of pids) process.kill(Number(pid));
+    for (let i = 0; i < 50 && isPortInUse(port); i++) execSync('sleep 0.1');
 }
 
 // Run main

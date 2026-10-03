@@ -16,6 +16,7 @@ node lib/proxy/src/server.js     # run the proxy directly (127.0.0.1:$CCP_PORT, 
 curl http://127.0.0.1:8765/health
 curl http://127.0.0.1:8765/v1/models
 ./bin/clap [--proxy DIR] [--update] [claude args...]
+./bin/clap --setup-models        # interactive: allowlist + where blocked models go -> ~/.clap/models.json, restarts proxy
 ./bin/clap --routes              # print the running proxy's routes + reroutes seen (GET /routes); starts nothing
 ```
 
@@ -50,8 +51,16 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 - **Matching:** an exact key beats a glob, and among globs the longest pattern wins. A trailing `[1m]` is stripped. A target of `""` means pass through unchanged.
 - **Overrides:** `CCP_ROUTES_FILE` (a JSON file), then `CCP_ROUTES` (inline JSON). `CCP_ROUTING=off` disables routing.
 - **What the client sees:** responses echo the *requested* model name, and translate.js no longer copies the upstream's model name into responses. The routed model goes in the `x-ccp-model` response header and in a `[route] a -> b` line in the proxy log, logged once per pair.
+- **Model marker:** each answer's first text gets a `[model: <upstream id>]\n` line, via `modelMarker` in translate.js, applied to both streaming and non-streaming responses. `anthropicToChisel` strips it from assistant history, so the upstream never sees it. Turn it off with `CCP_SHOW_MODEL=off`.
 - **`max_tokens`:** clamped to the routed model's `maxOutput` from the catalog.
 - Every route target must be an upstream catalog ID (`GET /v1/models`). Upstream rejects anything else, including Claude Code's raw names, with 403 `permission_denied`. The tests check route targets against `models.json`.
+
+**Allowlist (`loadPolicy`/`applyPolicy` in routing.js).** This check runs after routing, on the upstream ID.
+- **Sources:** `CCP_POLICY_FILE` (JSON `{allowed, reroute_blocked_to}`), overridden by `CCP_ALLOWED_MODELS` (comma-separated IDs or globs) and `CCP_REROUTE_BLOCKED_TO`.
+- **Behaviour:** an empty list allows everything. A blocked model goes to `reroute_blocked_to`; if that is null or `""`, the request gets a 400 `invalid_request_error`, which Claude Code shows verbatim as "API Error: 400 …". The reroute target must itself be allowed, otherwise the proxy refuses to start.
+- **Reporting:** `/routes` reports the policy, and `seen[].blocked` holds the model that was blocked.
+- **`clap` side:** `loadEnv` always points `CCP_POLICY_FILE` at `$CLAP_CACHE_DIR/models.json`. `--setup-models` writes that file and restarts the proxy, killing whatever listens on the port via `lsof` (Unix only).
+- **Scripting:** the setup step reads answers one per line from stdin (see `createPrompter`), so it can be scripted, as test.js does.
 
 **403 `permission_denied` usually comes from the content filter, not the model.** Upstream returns the same error for filtered *content*. Example: WebSearch's "Allows Claude to search the web…" description failed every request that included that tool, whatever the model. To debug, set `CCP_DEBUG=1`, replay the dumped request with curl, and remove tools or lines one at a time. Fixes go in `sanitizeSystem` and `sanitizeToolDesc` in translate.js. The latter now rewrites "Claude" to "the assistant" but leaves "Claude Code" alone.
 
@@ -67,6 +76,9 @@ To exercise the launcher without a real `claude` or touching `~/.clap`, put a st
 | `CCP_UPSTREAM` | Upstream base URL (default `https://server.codeium.com`) |
 | `CCP_DEFAULT_MODEL` | Model used when the request has none (default `swe-2-high`) |
 | `CCP_ROUTES` / `CCP_ROUTES_FILE` | Extra model routes (inline JSON / JSON file), merged over `routes.json` |
+| `CCP_POLICY_FILE` | Allowlist JSON (clap sets `$CLAP_CACHE_DIR/models.json`) |
+| `CCP_ALLOWED_MODELS` / `CCP_REROUTE_BLOCKED_TO` | Override the allowlist / blocked target (`""` = reject) |
+| `CCP_SHOW_MODEL` | `off` stops the `[model: ...]` line before answers |
 | `CCP_ROUTING` | `off` disables model routing |
 | `CCP_MAX_ATTEMPTS` | Upstream retry cap (default 8) |
 | `CCP_DEBUG` | Log requests and dump each request body to `$TMPDIR/ccp-req-*.json` |

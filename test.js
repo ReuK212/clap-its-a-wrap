@@ -196,6 +196,86 @@ test('sanitizeToolDesc rewrites Claude self-references, keeps "Claude Code"', ()
     }
 }
 
+// Test 11: allowlist policy
+const { loadPolicy, applyPolicy } = await import('./lib/proxy/src/routing.js');
+test('allowlist: allowed passes, blocked reroutes or rejects, empty allows all', () => {
+    const reroute = loadPolicy({ CCP_ALLOWED_MODELS: 'swe-2-high, swe-1-*', CCP_REROUTE_BLOCKED_TO: 'swe-2-high' });
+    const check = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(JSON.stringify(got)); };
+    check(applyPolicy('swe-1-6', reroute), { model: 'swe-1-6', blocked: false });
+    check(applyPolicy('swe-2-max', reroute), { model: 'swe-2-high', blocked: true });
+    check(applyPolicy('swe-2-max', loadPolicy({ CCP_ALLOWED_MODELS: 'swe-2-high' })), { model: null, blocked: true });
+    check(applyPolicy('anything', loadPolicy({})), { model: 'anything', blocked: false });
+});
+test('allowlist: env overrides the policy file; reroute target must be allowed', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clap-policy-')), 'models.json');
+    fs.writeFileSync(file, JSON.stringify({ allowed: ['swe-2-high'], reroute_blocked_to: 'swe-2-high' }));
+    if (loadPolicy({ CCP_POLICY_FILE: file }).reroute !== 'swe-2-high') throw new Error('file ignored');
+    if (loadPolicy({ CCP_POLICY_FILE: file, CCP_REROUTE_BLOCKED_TO: '' }).reroute !== null) throw new Error('env override ignored');
+    let threw = false;
+    try { loadPolicy({ CCP_ALLOWED_MODELS: 'swe-2-high', CCP_REROUTE_BLOCKED_TO: 'swe-2-max' }); } catch { threw = true; }
+    if (!threw) throw new Error('accepted a reroute target outside the allowlist');
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+});
+
+// Test 12: clap --setup-models (scripted) + a proxy enforcing the saved file
+{
+    const { spawn } = await import('child_process');
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clap-setup-'));
+    const port = String(20000 + Math.floor(Math.random() * 1000)); // nothing listens: uses the bundled snapshot
+    const env = { ...process.env, CLAP_CACHE_DIR: cacheDir, CCP_PORT: port, CLAP_WORKSPACE: cacheDir };
+    delete env.CCP_ALLOWED_MODELS; delete env.CCP_REROUTE_BLOCKED_TO; delete env.CCP_POLICY_FILE;
+    test('clap --setup-models saves the allowlist and reroute choice', () => {
+        const out = execFileSync(path.join(binDir, 'clap'), ['--setup-models'],
+            { env, input: 'not-a-model\nswe-2-high,swe-2-medium\n0\n', encoding: 'utf8' });
+        if (!/Not in the catalog: not-a-model/.test(out)) throw new Error('unknown model not rejected');
+        const saved = JSON.parse(fs.readFileSync(path.join(cacheDir, 'models.json'), 'utf8'));
+        if (saved.allowed.join() !== 'swe-2-high,swe-2-medium' || saved.reroute_blocked_to !== null) throw new Error(JSON.stringify(saved));
+    });
+    const server = spawn(process.execPath, [path.join(libDir, 'proxy', 'src', 'server.js')],
+        { env: { ...env, CCP_POLICY_FILE: path.join(cacheDir, 'models.json') }, stdio: 'ignore' });
+    let res = null;
+    for (let i = 0; i < 50 && !res; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        try {
+            res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+                method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }),
+            });
+        } catch {}
+    }
+    const body = res ? await res.json() : null;
+    server.kill();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+    test('proxy rejects a blocked model with a 400 naming the allowlist', () => {
+        if (!res || res.status !== 400 || !/swe-2-max \(routed from claude-opus-5-5\) is not allowed/.test(body.error.message))
+            throw new Error(JSON.stringify({ status: res?.status, body }));
+    });
+}
+
+// Test 10: [model: ...] marker before answers, stripped from history
+const { ChiselToAnthropicStream, eventsToMessage, anthropicToChisel } = await import('./lib/proxy/src/translate.js');
+test('streaming answer starts with the routed model marker, once', () => {
+    const tx = new ChiselToAnthropicStream('claude-opus-5-5', 'swe-2-max');
+    const sse = [...tx.feed({ thinking: 'hm' }), ...tx.feed({ text: 'po' }), ...tx.feed({ text: 'ng' }), ...tx.finish()].join('');
+    const texts = [...sse.matchAll(/"text_delta","text":"([^"]*)"/g)].map((m) => m[1]);
+    if (texts.join('') !== '[model: swe-2-max]\\npong') throw new Error(JSON.stringify(texts));
+    if (!sse.includes('"model":"claude-opus-5-5"')) throw new Error('requested model not echoed');
+});
+test('non-streaming answer gets the marker; none without a label', () => {
+    const evs = [{ tool: { id: 't1', name: 'Bash' } }, { toolArgsDelta: '{}' }, { text: 'done' }];
+    const msg = eventsToMessage(evs, 'claude-opus-5-5', 'swe-2-max');
+    if (msg.content.find((c) => c.type === 'text').text !== '[model: swe-2-max]\ndone') throw new Error(JSON.stringify(msg.content));
+    if (eventsToMessage(evs, 'x').content.find((c) => c.type === 'text').text !== 'done') throw new Error('marker without label');
+});
+test('marker is stripped from assistant history sent upstream', () => {
+    const r = anthropicToChisel({ messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'text', text: '[model: swe-2-max]\npong' }] },
+        { role: 'user', content: 'again' },
+    ] });
+    if (r.messages[1].text !== 'pong') throw new Error(JSON.stringify(r.messages[1].text));
+});
+
 // Summary
 console.log('\n' + '='.repeat(50));
 console.log(`Tests passed: ${passed}`);
