@@ -1,6 +1,6 @@
 {
   "name": "clap-its-a-wrap",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Run Claude Code on SWE-2 models through a local Anthropic-compatible proxy, with model routing and an allowlist",
   "type": "module",
   "bin": {
