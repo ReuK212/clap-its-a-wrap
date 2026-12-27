@@ -4,7 +4,7 @@
   "description": "Run Claude Code on other models through a local Anthropic-compatible proxy, with model routing and an allowlist. ATM: SWE-2 models as they're free with API",
   "type": "module",
   "bin": {
-    "clap": "./bin/clap"
+    "clap": "bin/clap"
   },
   "scripts": {
     "test": "node test.js"
